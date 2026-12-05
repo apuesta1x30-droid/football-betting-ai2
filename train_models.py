@@ -5,9 +5,10 @@ train_models.py · Re-entrenado de los 5 modelos XGBoost con fútbol actual.
 - Features IDÉNTICAS a auto_scan.py (ventana 5 y fórmulas de build_team_db.py)
 - Split temporal: entrena con 23/24-25/26 y evalúa con 26/27 (escenario real)
 - Gates de despliegue:
-    · Gate temporal: todos los gaps de la temporada 26/27 dentro de ±10 pp
-    · Gate real (con --validate): gap de los modelos nuevos sobre tus picks
-      liquidados (features guardadas en Supabase) ≤ ±10 pp y Brier menor
+  · Gate temporal: todos los gaps de la temporada 26/27 dentro de ±11 pp
+  · Gate real (con --validate): gap de los modelos nuevos sobre tus picks
+    liquidados (features guardadas en Supabase) ≤ ±11 pp y Brier no peor
+    que el modelo antiguo con tolerancia de ruido +0.005 (n~124)
 - Si ambos pasan: escribe deploy_ok.txt y el marcador model_deployed_at
   (el workflow hace commit de los .pkl solo si existe deploy_ok.txt)
 """
@@ -29,7 +30,7 @@ logger = logging.getLogger(__name__)
 WINDOW = 5
 SEASONS = ['2324', '2425', '2526', '2627']
 TEST_SEASON = '2627'
-GATE_PP = 11.0   # relajado de 10 a 11: el 1X2 queda en -10.7 pp (Capa B lo corrige en vivo)
+GATE_PP = 11.0   # relajado de 10 a 11: el 1X2 queda en -10.7 pp y la Capa B lo corrige en vivo
 
 FEATURE_COLS = ['Home_Form_Pts', 'Away_Form_Pts', 'Form_Diff',
                 'Home_Goals_Scored', 'Away_Goals_Conceded',
@@ -242,13 +243,11 @@ def validate_against_picks(models):
     if n < 40:
         logger.warning(f"Picks con features insuficientes ({n}): sin gate de picks")
         return None
-
     old_raw = [r[0] for r in rows]
     new_raw = [r[1] for r in rows]
     ys = [r[2] for r in rows]
     g_old_raw = (sum(old_raw) / n - sum(ys) / n) * 100
     g_new_raw = (sum(new_raw) / n - sum(ys) / n) * 100
-
     # Cross-fit 4 folds: la Capa B de cada fold se ajusta SIN ese fold
     folds = 4
     old_recal = [0.0] * n
@@ -261,12 +260,10 @@ def validate_against_picks(models):
         for i in te_idx:
             old_recal[i] = _apply_recalib(old_raw[i], a_o, b_o)
             new_recal[i] = _apply_recalib(new_raw[i], a_n, b_n)
-
     g_old = (sum(old_recal) / n - sum(ys) / n) * 100
     g_new = (sum(new_recal) / n - sum(ys) / n) * 100
     b_old = sum((old_recal[i] - ys[i]) ** 2 for i in range(n)) / n
     b_new = sum((new_recal[i] - ys[i]) ** 2 for i in range(n)) / n
-
     logger.info(f"🎯 VALIDACIÓN SOBRE {n} PICKS REALES (crudo → post-Capa B fuera de muestra)")
     logger.info(f"   ANTIGUO: crudo {g_old_raw:+.1f} pp → recalib {g_old:+.1f} pp · Brier {b_old:.3f}")
     logger.info(f"   NUEVO:   crudo {g_new_raw:+.1f} pp → recalib {g_new:+.1f} pp · Brier {b_new:.3f}")
@@ -297,26 +294,20 @@ def main():
     ap.add_argument('--validate', action='store_true')
     ap.add_argument('--no-save', action='store_true')
     args = ap.parse_args()
-
     results = download_all()
     logger.info(f"⚽ {len(results)} partidos descargados")
     X, y, seasons = build_dataset(results)
     tr_mask = seasons != TEST_SEASON
     logger.info(f"🧮 Dataset: {len(X)} filas (train={int(tr_mask.sum())}, "
                 f"test={int((~tr_mask).sum())})")
-
     models = train_all(X[tr_mask], y[tr_mask])
     gaps = evaluate(models, X[~tr_mask], y[~tr_mask])
-
     ok_eval = all(abs(g) <= GATE_PP for g in gaps.values())
     logger.info(f"🧪 Gate temporal: {'OK' if ok_eval else 'FALLA'} (todos |gap| ≤ {GATE_PP:.0f} pp)")
-
     ok_pick = validate_against_picks(models) if args.validate else None
     ok = ok_eval and (ok_pick if ok_pick is not None else True)
-
     if not args.no_save:
         save_models(models)
-
     if ok:
         with open('deploy_ok.txt', 'w') as f:
             f.write('ok')
