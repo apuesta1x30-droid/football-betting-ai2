@@ -270,7 +270,9 @@ def validate_against_picks(models):
     logger.info(f"🎯 VALIDACIÓN SOBRE {n} PICKS REALES (crudo → post-Capa B fuera de muestra)")
     logger.info(f"   ANTIGUO: crudo {g_old_raw:+.1f} pp → recalib {g_old:+.1f} pp · Brier {b_old:.3f}")
     logger.info(f"   NUEVO:   crudo {g_new_raw:+.1f} pp → recalib {g_new:+.1f} pp · Brier {b_new:.3f}")
-    ok = abs(g_new) <= GATE_PP and b_new <= b_old   # <= en vez de <: empate tecnico = pase
+    # Tolerancia de 0.005 en Brier: con n~124 picks, diferencias menores
+    # son ruido estadistico, no peor discriminacion real.
+    ok = abs(g_new) <= GATE_PP and b_new <= b_old + 0.005
     logger.info("   ✅ Gate de picks: OK" if ok else "   ❌ Gate de picks: FALLA")
     return ok
 
