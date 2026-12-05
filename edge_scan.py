@@ -248,9 +248,10 @@ def scan_edge():
         elif existing:
             saltados += 1  # ya liquidado en otra época: no se toca
         else:
-            if tracker.register_pick(vb):
-                registrados += 1
-                send_telegram_message(format_value_bet_alert(vb, cfg['kelly']))
+            # MODO SOLO-FUSION (5/12): el consenso/vapor puro no tiene edge
+            # (yield -0.05); solo se actua cuando la senal coincide con un
+            # pick PENDIENTE del modelo (doble confirmacion).
+            saltados += 1
     logger.info(f"💾 {registrados} picks de edge registrados · "
                 f"{fusionados} fusionados con el modelo · "
                 f"{saltados} omitidos (ya liquidados)")
