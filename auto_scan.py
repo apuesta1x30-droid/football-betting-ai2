@@ -52,11 +52,9 @@ EV_THRESHOLD_MIN = 2.0
 # Solo actúa mientras la Capa B viva está inactiva; al arrancar ella
 # (30 liquidados post-despliegue), la semilla se apaga sola.
 SEED_CALIB_PP = {
-    'Over 1.5 Goles': +1.2,
-    'Over 2.5 Goles': +3.6,
-    'Over 3.5 Goles': +5.0,
-    'BTTS - Sí (Ambos marcan)': +1.5,
-    'BTTS - No': -1.5,
+    'Over 1.5 Goles': +2.0,   # gap temporal -1.9 pp
+    'Over 2.5 Goles': +3.0,   # gap temporal -2.8 pp
+    'Over 3.5 Goles': +3.5,   # gap temporal -3.6 pp
 }
 
 DEFAULT_EV_NOTIFY = 10.0
