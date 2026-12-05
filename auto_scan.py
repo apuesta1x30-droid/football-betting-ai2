@@ -104,11 +104,12 @@ def league_blacklist(tracker, min_n=8, min_pnl=-5.0):
 
 
 def compute_recalib(tracker, min_n=30, weeks_back=4):
-    """Capa B: recalibración empírica usando solo picks recientes.
-    Evita contaminación por picks antiguos inflados.
+    """Capa B: recalibración empírica con picks recientes SOLO de familias
+    activas (las familias en cuarentena no contaminan los coeficientes).
     Devuelve {'alpha', 'beta', 'n'} o None si hay pocos liquidados."""
     if not tracker or not tracker.enabled:
         return None
+    paused = family_circuit_breaker(tracker)
     cutoff_date = datetime.now(timezone.utc) - timedelta(weeks=weeks_back)
     try:
         resp = tracker.client.table('meta').select('value') \
@@ -127,8 +128,11 @@ def compute_recalib(tracker, min_n=30, weeks_back=4):
     for p in tracker.get_all_picks():
         if p.get('status') not in ('won', 'lost') or p.get('prob_ia') is None:
             continue
+        fam = 'Overs' if (p.get('mercado') or '').startswith('Over') else '1X2'
+        if paused.get(fam):
+            continue
         try:
-            pick_time = datetime.fromisoformat(p.get('timestamp', '').replace('Z', '+00:00'))
+            pick_time = datetime.fromisoformat(p.get('timestamp').replace('Z', '+00:00'))
             if pick_time < cutoff_date:
                 continue
         except Exception:
@@ -140,8 +144,8 @@ def compute_recalib(tracker, min_n=30, weeks_back=4):
             continue
     n = len(xs)
     if n < min_n:
-        logger.info(f"🧮 Capa B: insuficientes picks recientes "
-                    f"({n}/{min_n} en últimas {weeks_back} semanas)")
+        logger.info(f"🧮 Capa B: insuficientes picks recientes de familias "
+                    f"activas ({n}/{min_n} en últimas {weeks_back} semanas)")
         return None
     mx = sum(xs) / n
     my = sum(ys) / n
@@ -150,7 +154,10 @@ def compute_recalib(tracker, min_n=30, weeks_back=4):
         return None
     beta = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
     alpha = my - beta * mx
-    logger.info(f"🧮 Capa B (últimas {weeks_back} semanas): "
+    # Estabilizador (dic): sin rafagas de amplificacion/compresion
+    beta = max(0.85, min(1.10, beta))
+    alpha = max(-0.05, min(0.05, alpha))
+    logger.info(f"🧮 Capa B (últimas {weeks_back} semanas, familias activas): "
                 f"p_corr = {alpha:.3f} + {beta:.3f}·p (n={n})")
     return {'alpha': alpha, 'beta': beta, 'n': n}
 
@@ -312,13 +319,40 @@ def calculate_over05_ht_prob(prob_over25):
 
 
 def family_circuit_breaker(tracker):
-    # Pausa una familia (Overs/1X2) si su yield en los ultimos 30
-    # liquidados es menor que -0.15 unidades.
+    # Pausa una familia (Overs/1X2) si su yield en los ultimos 30 liquidados
+    # de la EPOCA ACTUAL (posterior al despliegue de modelos) es < -0.15 u.
+    # Tras un reentrenamiento, la memoria se reinicia y la familia puede
+    # volver a fluir para ser medida de nuevo.
     picks = [p for p in tracker.get_all_picks() if p.get('status') in ('won', 'lost')]
+    cutoff = None
+    try:
+        resp = tracker.client.table('meta').select('value') \
+            .eq('key', 'model_deployed_at').execute()
+        if resp.data:
+            cutoff = datetime.fromisoformat(
+                resp.data[0]['value'].replace('Z', '+00:00'))
+            if cutoff.tzinfo is None:
+                cutoff = cutoff.replace(tzinfo=timezone.utc)
+    except Exception:
+        cutoff = None
     out = {}
     for fam, pred in (('Overs', lambda m: m.startswith('Over')),
                       ('1X2', lambda m: not m.startswith('Over'))):
-        rows = [p for p in picks if pred(p.get('mercado') or '')]
+        rows = []
+        for p in picks:
+            if not pred(p.get('mercado') or ''):
+                continue
+            if cutoff:
+                try:
+                    t = datetime.fromisoformat(
+                        (p.get('timestamp') or '').replace('Z', '+00:00'))
+                    if t.tzinfo is None:
+                        t = t.replace(tzinfo=timezone.utc)
+                    if t < cutoff:
+                        continue
+                except Exception:
+                    continue
+            rows.append(p)
         rows.sort(key=lambda p: p.get('id') or 0, reverse=True)
         rows = rows[:30]
         if len(rows) < 15:
