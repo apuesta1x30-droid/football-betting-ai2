@@ -37,10 +37,10 @@ jobs:
             git config user.name "github-actions"
             git config user.email "github-actions@github.com"
             git add model_*.pkl
-            git commit -m "🤖 Modelos re-entrenados y validados (gates OK)"
+            git commit -m "Modelos re-entrenados y validados (gates OK)" || echo "sin cambios que commitear"
             git pull --rebase origin main
             git push
-            echo "✅ Modelos commiteados a main"
+            echo "Modelos commiteados a main"
           else
-            echo "❌ Validación no superada: los modelos NO se commitean"
+            echo "Validacion no superada: los modelos NO se commitean"
           fi
