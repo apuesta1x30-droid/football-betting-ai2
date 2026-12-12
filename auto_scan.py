@@ -353,7 +353,7 @@ def family_circuit_breaker(tracker):
             rows.append(p)
         rows.sort(key=lambda p: p.get('id') or 0, reverse=True)
         rows = rows[:30]
-        if len(rows) < 15:
+        if len(rows) < 8:
             out[fam] = False
             continue
         units = 0.0
