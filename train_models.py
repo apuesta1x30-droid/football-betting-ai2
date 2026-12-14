@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
 """
-train_models.py · Re-entrenado de los 5 modelos XGBoost con fútbol actual.
-- Datos: football-data.co.uk (20 ligas, temporadas 23/24 → 26/27)
-- Features IDÉNTICAS a auto_scan.py (ventana 5 y fórmulas de build_team_db.py)
-- Split temporal: entrena con 23/24-25/26 y evalúa con 26/27 (escenario real)
-- Gates de despliegue:
-  · Gate temporal: todos los gaps de la temporada 26/27 dentro de ±11 pp
-  · Gate real (con --validate): gap de los modelos nuevos sobre tus picks
-    liquidados (features guardadas en Supabase) ≤ ±11 pp y Brier no peor
-    que el modelo antiguo con tolerancia de ruido +0.005 (n~124)
-- Si ambos pasan: escribe deploy_ok.txt y el marcador model_deployed_at
-  (el workflow hace commit de los .pkl solo si existe deploy_ok.txt)
+train_models.py v2 · Re-entrenado con features de mercado y gates por familia.
+Novedades vs v1:
+- Features de mercado: probabilidades implícitas devig de 1X2 (AvgH/D/A) y
+  Over 2.5 (AvgO25/AvgU25) de football-data, idénticas a las que auto_scan.py
+  calcula en vivo desde The Odds API (Mkt_Impl_H/D/A/O25).
+- Gate de picks POR FAMILIA (Overs / 1X2): un modelo que arregle una familia
+  rompiendo la otra ya no puede desplegarse (lección del reentrenamiento del 5/12).
+- Se mantienen: gate temporal ±11 pp y Brier agregado con tolerancia +0.005.
 """
 import io
 import bisect
@@ -30,11 +27,18 @@ logger = logging.getLogger(__name__)
 WINDOW = 5
 SEASONS = ['2324', '2425', '2526', '2627']
 TEST_SEASON = '2627'
-GATE_PP = 11.0   # relajado de 10 a 11: el 1X2 queda en -10.7 pp y la Capa B lo corrige en vivo
+GATE_PP = 11.0
+BRIER_TOL = 0.005   # con n~124 picks, diferencias menores son ruido
+MIN_N_FAM = 15      # muestra mínima para exigir gate propio por familia
 
 FEATURE_COLS = ['Home_Form_Pts', 'Away_Form_Pts', 'Form_Diff',
                 'Home_Goals_Scored', 'Away_Goals_Conceded',
-                'Goal_Threat_Diff', 'Combined_Over25_Rate', 'Combined_BTTS_Rate']
+                'Goal_Threat_Diff', 'Combined_Over25_Rate', 'Combined_BTTS_Rate',
+                'Mkt_Impl_H', 'Mkt_Impl_D', 'Mkt_Impl_A', 'Mkt_Impl_O25']
+
+# Defaults para picks antiguos sin features de mercado (gate de picks)
+MKT_DEFAULTS = {'Mkt_Impl_H': 1/3, 'Mkt_Impl_D': 1/3,
+                'Mkt_Impl_A': 1/3, 'Mkt_Impl_O25': 0.5}
 
 DEFAULTS = {'pts': 7.0, 'gf': 1.4, 'ga': 1.4, 'o25': 0.50, 'btts': 0.50}
 
@@ -56,6 +60,22 @@ XGB_PARAMS = dict(n_estimators=250, max_depth=3, learning_rate=0.05,
                   reg_lambda=1.0, random_state=42, n_jobs=2)
 
 
+def _devig3(h, d, a):
+    vals = [h, d, a]
+    if any(pd.isna(v) or v <= 1.0 for v in vals):
+        return 1/3, 1/3, 1/3
+    inv = [1.0 / v for v in vals]
+    s = sum(inv)
+    return inv[0]/s, inv[1]/s, inv[2]/s
+
+
+def _devig2(o, u):
+    if pd.isna(o) or pd.isna(u) or o <= 1.0 or u <= 1.0:
+        return 0.5
+    io, iu = 1.0/o, 1.0/u
+    return io / (io + iu)
+
+
 def download_all():
     dfs = []
     for season in SEASONS:
@@ -68,7 +88,14 @@ def download_all():
                 df = pd.read_csv(io.StringIO(r.text))
                 if not {"Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG"}.issubset(df.columns):
                     continue
-                df = df[["Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG"]].copy()
+                for c in ("AvgH", "AvgD", "AvgA", "Avg>2.5", "Avg<2.5"):
+                    if c not in df.columns:
+                        df[c] = np.nan
+                    else:
+                        df[c] = pd.to_numeric(df[c], errors="coerce")
+                df = df.rename(columns={'Avg>2.5': 'AvgO25', 'Avg<2.5': 'AvgU25'})
+                df = df[["Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG",
+                         "AvgH", "AvgD", "AvgA", "AvgO25", "AvgU25"]].copy()
                 df["Date"] = pd.to_datetime(df["Date"], dayfirst=True, errors="coerce")
                 df["FTHG"] = pd.to_numeric(df["FTHG"], errors="coerce")
                 df["FTAG"] = pd.to_numeric(df["FTAG"], errors="coerce")
@@ -110,9 +137,12 @@ def build_dataset(results):
         hg, ag = int(r.FTHG), int(r.FTAG)
         h = rolling_stats(*hist.get(home, ([], [])), d)
         a = rolling_stats(*hist.get(away, ([], [])), d)
+        ih, idd, ia = _devig3(r.AvgH, r.AvgD, r.AvgA)
+        io25 = _devig2(r.AvgO25, r.AvgU25)
         feats.append([h['pts'], a['pts'], h['pts'] - a['pts'],
                       h['gf'], a['ga'], h['gf'] - a['ga'],
-                      (h['o25'] + a['o25']) / 2, (h['btts'] + a['btts']) / 2])
+                      (h['o25'] + a['o25']) / 2, (h['btts'] + a['btts']) / 2,
+                      ih, idd, ia, io25])
         total = hg + ag
         o25 = 1 if total >= 3 else 0
         btts = 1 if hg > 0 and ag > 0 else 0
@@ -175,7 +205,6 @@ def save_models(models):
 
 
 def _lin_recalib(pairs):
-    """Mínimos cuadrados p -> y sobre lista de (p, y). Devuelve (alpha, beta)."""
     n = len(pairs)
     if n < 10:
         return 0.0, 1.0
@@ -192,11 +221,24 @@ def _apply_recalib(p, alpha, beta):
     return max(0.03, min(0.97, alpha + beta * p))
 
 
+def _crossfit_gaps(old_raw, new_raw, ys, folds=4):
+    n = len(ys)
+    old_recal = [0.0] * n
+    new_recal = [0.0] * n
+    for k in range(folds):
+        tr_idx = [i for i in range(n) if i % folds != k]
+        te_idx = [i for i in range(n) if i % folds == k]
+        a_o, b_o = _lin_recalib([(old_raw[i], ys[i]) for i in tr_idx])
+        a_n, b_n = _lin_recalib([(new_raw[i], ys[i]) for i in tr_idx])
+        for i in te_idx:
+            old_recal[i] = _apply_recalib(old_raw[i], a_o, b_o)
+            new_recal[i] = _apply_recalib(new_raw[i], a_n, b_n)
+    return old_recal, new_recal
+
+
 def validate_against_picks(models):
-    """Compara ANTIGUO vs NUEVO sobre picks reales SIMULANDO PRODUCCIÓN:
-    prob cruda + Capa B (recalibración lineal) ajustada FUERA DE MUESTRA
-    (cross-fit 4 folds). El gap crudo en picks siempre es positivo por sesgo
-    de selección; lo que decide es el gap post-recalibración y el Brier."""
+    """Compara ANTIGUO vs NUEVO sobre picks reales SIMULANDO PRODUCCIÓN,
+    en agregado Y POR FAMILIA (cross-fit 4 folds fuera de muestra)."""
     from stats_tracker import StatsTracker
     tr = StatsTracker()
     if not tr.enabled:
@@ -209,10 +251,22 @@ def validate_against_picks(models):
         f = p.get('features') or p.get('Features')
         if not f:
             continue
-        try:
-            X = pd.DataFrame([{c: float(f[c]) for c in FEATURE_COLS}])
-        except Exception:
+        row, okf = {}, True
+        for c in FEATURE_COLS:
+            if c in f:
+                try:
+                    row[c] = float(f[c])
+                except Exception:
+                    okf = False
+                    break
+            elif c in MKT_DEFAULTS:
+                row[c] = MKT_DEFAULTS[c]   # picks antiguos sin features de mercado
+            else:
+                okf = False
+                break
+        if not okf:
             continue
+        X = pd.DataFrame([row])
         merc = (p.get('mercado') or '').lower()
         pred = None
         if 'over 1.5' in merc:
@@ -237,8 +291,9 @@ def validate_against_picks(models):
                 pred = probs[2]
         if pred is None:
             continue
+        fam = 'Overs' if merc.startswith('over') else '1X2'
         rows.append((float(p['prob_ia']), float(pred),
-                     1.0 if p['status'] == 'won' else 0.0))
+                     1.0 if p['status'] == 'won' else 0.0, fam))
     n = len(rows)
     if n < 40:
         logger.warning(f"Picks con features insuficientes ({n}): sin gate de picks")
@@ -246,20 +301,10 @@ def validate_against_picks(models):
     old_raw = [r[0] for r in rows]
     new_raw = [r[1] for r in rows]
     ys = [r[2] for r in rows]
+    fams = [r[3] for r in rows]
     g_old_raw = (sum(old_raw) / n - sum(ys) / n) * 100
     g_new_raw = (sum(new_raw) / n - sum(ys) / n) * 100
-    # Cross-fit 4 folds: la Capa B de cada fold se ajusta SIN ese fold
-    folds = 4
-    old_recal = [0.0] * n
-    new_recal = [0.0] * n
-    for k in range(folds):
-        tr_idx = [i for i in range(n) if i % folds != k]
-        te_idx = [i for i in range(n) if i % folds == k]
-        a_o, b_o = _lin_recalib([(old_raw[i], ys[i]) for i in tr_idx])
-        a_n, b_n = _lin_recalib([(new_raw[i], ys[i]) for i in tr_idx])
-        for i in te_idx:
-            old_recal[i] = _apply_recalib(old_raw[i], a_o, b_o)
-            new_recal[i] = _apply_recalib(new_raw[i], a_n, b_n)
+    old_recal, new_recal = _crossfit_gaps(old_raw, new_raw, ys)
     g_old = (sum(old_recal) / n - sum(ys) / n) * 100
     g_new = (sum(new_recal) / n - sum(ys) / n) * 100
     b_old = sum((old_recal[i] - ys[i]) ** 2 for i in range(n)) / n
@@ -267,9 +312,26 @@ def validate_against_picks(models):
     logger.info(f"🎯 VALIDACIÓN SOBRE {n} PICKS REALES (crudo → post-Capa B fuera de muestra)")
     logger.info(f"   ANTIGUO: crudo {g_old_raw:+.1f} pp → recalib {g_old:+.1f} pp · Brier {b_old:.3f}")
     logger.info(f"   NUEVO:   crudo {g_new_raw:+.1f} pp → recalib {g_new:+.1f} pp · Brier {b_new:.3f}")
-    # Tolerancia de 0.005 en Brier: con n~124 picks, diferencias menores
-    # son ruido estadistico, no peor discriminacion real.
-    ok = abs(g_new) <= GATE_PP and b_new <= b_old + 0.005
+    ok_agg = abs(g_new) <= GATE_PP and b_new <= b_old + BRIER_TOL
+    ok_fam = True
+    for fam in ('Overs', '1X2'):
+        idx_f = [i for i in range(n) if fams[i] == fam]
+        nf = len(idx_f)
+        if nf < MIN_N_FAM:
+            logger.info(f"   [{fam}] n={nf} < {MIN_N_FAM}: sin gate propio (muestra corta)")
+            continue
+        o_r = [old_raw[i] for i in idx_f]
+        n_r = [new_raw[i] for i in idx_f]
+        y_f = [ys[i] for i in idx_f]
+        o_rec, n_rec = _crossfit_gaps(o_r, n_r, y_f)
+        g_f = (sum(n_rec) / nf - sum(y_f) / nf) * 100
+        b_f_old = sum((o_rec[i] - y_f[i]) ** 2 for i in range(nf)) / nf
+        b_f_new = sum((n_rec[i] - y_f[i]) ** 2 for i in range(nf)) / nf
+        ok_f = abs(g_f) <= GATE_PP and b_f_new <= b_f_old + BRIER_TOL
+        ok_fam = ok_fam and ok_f
+        logger.info(f"   [{fam}] n={nf} · gap recalib {g_f:+.1f} pp · Brier nuevo "
+                    f"{b_f_new:.3f} vs antiguo {b_f_old:.3f} → {'OK' if ok_f else 'FALLA'}")
+    ok = ok_agg and ok_fam
     logger.info("   ✅ Gate de picks: OK" if ok else "   ❌ Gate de picks: FALLA")
     return ok
 
