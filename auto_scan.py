@@ -365,6 +365,39 @@ def family_circuit_breaker(tracker):
         out[fam] = (units / len(rows)) < -0.15
     return out
 
+def market_implied_features(event):
+    """Probabilidades implícitas del mercado (devig), mismas features que
+    train_models.py v2 calcula desde football-data (AvgH/D/A y AvgO25/U25)."""
+    h2h, tot = {}, {}
+    for bm in event.get("bookmakers", []):
+        for mk in bm.get("markets", []):
+            if mk.get("key") == "h2h":
+                for out in mk.get("outcomes", []):
+                    nm, pr = out.get("name"), out.get("price")
+                    if nm and pr and (nm not in h2h or pr > h2h[nm]):
+                        h2h[nm] = pr
+            elif mk.get("key") == "totals":
+                for out in mk.get("outcomes", []):
+                    if out.get("point") == 2.5:
+                        nm, pr = out.get("name"), out.get("price")
+                        if nm and pr and (nm not in tot or pr > tot[nm]):
+                            tot[nm] = pr
+    home, away = event.get("home_team"), event.get("away_team")
+    vals = [h2h.get(home), h2h.get("Draw"), h2h.get(away)]
+    if any(v is None or v <= 1.0 for v in vals):
+        ih = idd = ia = 1.0 / 3.0
+    else:
+        inv = [1.0 / v for v in vals]
+        s = sum(inv)
+        ih, idd, ia = inv[0]/s, inv[1]/s, inv[2]/s
+    o, u = tot.get("Over"), tot.get("Under")
+    if o is None or u is None or o <= 1.0 or u <= 1.0:
+        io25 = 0.5
+    else:
+        io25 = (1.0/o) / (1.0/o + 1.0/u)
+    return ih, idd, ia, io25
+
+
 
 def scan_value_bets():
     logger.info("🚀 Iniciando escaneo automático...")
@@ -446,6 +479,7 @@ def scan_value_bets():
                         + away_stats.get('Last_Over25_Rate', 0.50)) / 2
         combined_btts = (home_stats.get('Last_BTTS_Rate', 0.50)
                          + away_stats.get('Last_BTTS_Rate', 0.50)) / 2
+        ih, idd, ia, io25 = market_implied_features(event)
         features = pd.DataFrame([{
             'Home_Form_Pts': home_stats.get('Last_Form_Pts', 7),
             'Away_Form_Pts': away_stats.get('Last_Form_Pts', 7),
@@ -454,7 +488,11 @@ def scan_value_bets():
             'Away_Goals_Conceded': away_stats.get('Last_Goals_Conceded_Avg', 1.4),
             'Goal_Threat_Diff': goal_threat_diff,
             'Combined_Over25_Rate': combined_o25,
-            'Combined_BTTS_Rate': combined_btts
+            'Combined_BTTS_Rate': combined_btts,
+            'Mkt_Impl_H': ih,
+            'Mkt_Impl_D': idd,
+            'Mkt_Impl_A': ia,
+            'Mkt_Impl_O25': io25
         }])
 
         probs_1x2 = models['1x2'].predict_proba(features)[0]
