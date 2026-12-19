@@ -659,7 +659,14 @@ def scan_value_bets():
     else:
         send_telegram_message("💤 <b>Escaneo completado</b>\n"
                               "Sin Value Bets detectadas en las próximas horas.")
-    return 0
+      try:
+        tracker.client.table('meta').upsert(
+            {'key': 'last_scan_heartbeat',
+             'value': datetime.now(timezone.utc).isoformat()},
+            on_conflict='key').execute()
+    except Exception as e:
+        logger.debug(f"Heartbeat no escrito: {e}")  
+  return 0
 
 
 if __name__ == "__main__":
