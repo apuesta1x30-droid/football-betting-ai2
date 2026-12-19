@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-v1.1 · Escaneo automático de value bets con auto-ajuste dinámico.
-- FIX 19/12: adaptador _predict(): conviven modelos de 8 features (época
-  05/12) y de 12 (con features de mercado). Evita el ValueError de
-  feature_names mismatch que tumbó los scans del 15-19/12.
+v1.2 · Escaneo automático de value bets con auto-ajuste dinámico.
+- FIX 19/12 (v1.1): adaptador _predict(): conviven modelos de 8 features
+  (época 05/12) y de 12 (con features de mercado).
+- v1.2: heartbeat 'last_scan_heartbeat' en meta al final de cada scan
+  correcto: el watchdog (watchdog.py) alerta si el sistema calla >13 h.
 - Régimen normal: EV_THRESHOLD_MIN = 2.0 con Capa B activa.
 - CORTACIRCUITOS POR FAMILIA con memoria de época (model_deployed_at) y
   reacción rápida (n>=8): pausa Overs o 1X2 si su yield de época < -0.15 u.
@@ -659,14 +660,14 @@ def scan_value_bets():
     else:
         send_telegram_message("💤 <b>Escaneo completado</b>\n"
                               "Sin Value Bets detectadas en las próximas horas.")
-      try:
+    try:
         tracker.client.table('meta').upsert(
             {'key': 'last_scan_heartbeat',
              'value': datetime.now(timezone.utc).isoformat()},
             on_conflict='key').execute()
     except Exception as e:
-        logger.debug(f"Heartbeat no escrito: {e}")  
-  return 0
+        logger.debug(f"Heartbeat no escrito: {e}")
+    return 0
 
 
 if __name__ == "__main__":
