@@ -58,10 +58,11 @@ OLD8 = ['Home_Form_Pts', 'Away_Form_Pts', 'Form_Diff',
 
 def _predict(model, feats):
     """Compatibilidad de generaciones: modelos viejos (8 features) y
-    nuevos (12 features con Mkt_Impl_*)."""
+    nuevos (12 features con Mkt_Impl_*). Devuelve el vector de
+    probabilidades del único row predicho."""
     if getattr(model, 'n_features_in_', 12) == 8:
-        return model.predict_proba(feats[OLD8])
-    return model.predict_proba(feats)
+        return model.predict_proba(feats[OLD8])[0]
+    return model.predict_proba(feats)[0]
 
 
 def load_auto_tune_config(tracker):
