@@ -1,25 +1,18 @@
 #!/usr/bin/env python3
 """
-v0.9 · Escaneo automático de value bets con auto-ajuste dinámico.
-- Régimen normal: EV_THRESHOLD_MIN = 2.0 con Capa B activa corrigiendo probs.
-- CORTACIRCUITOS POR FAMILIA (28/11): pausa Overs o 1X2 si su yield en los
-  últimos 30 liquidados es < -0.15 u. La cuarentena se levanta sola cuando
-  el yield de la familia se recupera.
-- Lee configuración de auto_tune.py (EV mínimo + Kelly) desde Supabase.
-- Envía alertas a Telegram (máx 10 por escaneo, las de mayor EV).
-- Modo seguridad (gap > +10): banner de aviso y picks solo para registro.
-- Registra picks en Supabase con features del modelo y message_id de Telegram.
-- Filtra por hora actual (solo partidos futuros).
-- OMITE partidos con algún equipo fuera de team_stats_db (resolve_team con
-  normalización y contención para nombres de API vs CSV).
-- Deduplica picks ya alertados (no re-alerta en scans posteriores).
-- Lista negra empírica de ligas (n≥8 y PnL≤-5).
-- The Odds API con rotación de claves (odds_client).
-- Capa B viva (recalibración con picks liquidados post-despliegue) y,
-  mientras está inactiva, Capa B SEMILLA (sesgo medido fuera de muestra
-  en la validación temporal del 12/09, n=738).
-- Techo duro de stake MAX_STAKE (rampa 1% hasta la revisión del 12/12).
-- Ventana de cuotas 1.4-2.4 (decisión del usuario).
+v1.1 · Escaneo automático de value bets con auto-ajuste dinámico.
+- FIX 19/12: adaptador _predict(): conviven modelos de 8 features (época
+  05/12) y de 12 (con features de mercado). Evita el ValueError de
+  feature_names mismatch que tumbó los scans del 15-19/12.
+- Régimen normal: EV_THRESHOLD_MIN = 2.0 con Capa B activa.
+- CORTACIRCUITOS POR FAMILIA con memoria de época (model_deployed_at) y
+  reacción rápida (n>=8): pausa Overs o 1X2 si su yield de época < -0.15 u.
+- Capa B viva SOLO con familias activas + estabilizador de coeficientes
+  (beta [0.85, 1.10], alpha [-0.05, +0.05]); semilla mientras está inactiva.
+- Features de mercado (Mkt_Impl_H/D/A/O25): probabilidades implícitas
+  devig de The Odds API, idénticas a las de train_models.py v2.
+- Auto-ajuste (EV/Kelly), modo seguridad (gap > +10), lista negra de ligas,
+  dedup de alertas, ventana de cuotas 1.4-2.4, techo MAX_STAKE (rampa 1%).
 """
 import os
 import sys
@@ -44,24 +37,31 @@ logger = logging.getLogger(__name__)
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
 TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID', '')
 
-# Régimen normal: Capa B activa corrige probabilidades en vivo.
 EV_THRESHOLD_MIN = 2.0
 
-# Capa B SEMILLA: sesgo medido FUERA DE MUESTRA en la validación temporal
-# (temporada 26/27, n=738) del 12/09, en puntos porcentuales de probabilidad.
-# Solo actúa mientras la Capa B viva está inactiva; al arrancar ella
-# (30 liquidados post-despliegue), la semilla se apaga sola.
 SEED_CALIB_PP = {
-    'Over 1.5 Goles': +2.0,   # gap temporal -1.9 pp
-    'Over 2.5 Goles': +3.0,   # gap temporal -2.8 pp
-    'Over 3.5 Goles': +3.5,   # gap temporal -3.6 pp
+    'Over 1.5 Goles': +2.0,
+    'Over 2.5 Goles': +3.0,
+    'Over 3.5 Goles': +3.5,
 }
 
 DEFAULT_EV_NOTIFY = 10.0
 DEFAULT_KELLY = 4
-MAX_STAKE = 0.010   # rampa real 14/11-12/12: tope 1% por pick (revisión 12/12)
+MAX_STAKE = 0.010   # rampa real: tope 1% por pick hasta la revisión de puerta B
 
 META_KEY_AUTO_TUNE = 'auto_tune'
+
+OLD8 = ['Home_Form_Pts', 'Away_Form_Pts', 'Form_Diff',
+        'Home_Goals_Scored', 'Away_Goals_Conceded',
+        'Goal_Threat_Diff', 'Combined_Over25_Rate', 'Combined_BTTS_Rate']
+
+
+def _predict(model, feats):
+    """Compatibilidad de generaciones: modelos viejos (8 features) y
+    nuevos (12 features con Mkt_Impl_*)."""
+    if getattr(model, 'n_features_in_', 12) == 8:
+        return model.predict_proba(feats[OLD8])
+    return model.predict_proba(feats)
 
 
 def load_auto_tune_config(tracker):
@@ -99,6 +99,55 @@ def league_blacklist(tracker, min_n=8, min_pnl=-5.0):
         else:
             a['pnl'] -= 1.0
     return {lg for lg, a in agg.items() if a['n'] >= min_n and a['pnl'] <= min_pnl}
+
+
+def family_circuit_breaker(tracker):
+    # Pausa una familia (Overs/1X2) si su yield en los ultimos 30 liquidados
+    # de la EPOCA ACTUAL (posterior al despliegue de modelos) es < -0.15 u.
+    # Reaccion rapida en epocas nuevas: decide desde n>=8.
+    picks = [p for p in tracker.get_all_picks() if p.get('status') in ('won', 'lost')]
+    cutoff = None
+    try:
+        resp = tracker.client.table('meta').select('value') \
+            .eq('key', 'model_deployed_at').execute()
+        if resp.data:
+            cutoff = datetime.fromisoformat(
+                resp.data[0]['value'].replace('Z', '+00:00'))
+            if cutoff.tzinfo is None:
+                cutoff = cutoff.replace(tzinfo=timezone.utc)
+    except Exception:
+        cutoff = None
+    out = {}
+    for fam, pred in (('Overs', lambda m: m.startswith('Over')),
+                      ('1X2', lambda m: not m.startswith('Over'))):
+        rows = []
+        for p in picks:
+            if not pred(p.get('mercado') or ''):
+                continue
+            if cutoff:
+                try:
+                    t = datetime.fromisoformat(
+                        (p.get('timestamp') or '').replace('Z', '+00:00'))
+                    if t.tzinfo is None:
+                        t = t.replace(tzinfo=timezone.utc)
+                    if t < cutoff:
+                        continue
+                except Exception:
+                    continue
+            rows.append(p)
+        rows.sort(key=lambda p: p.get('id') or 0, reverse=True)
+        rows = rows[:30]
+        if len(rows) < 8:
+            out[fam] = False
+            continue
+        units = 0.0
+        for p in rows:
+            if p['status'] == 'won':
+                units += float(p['cuota']) - 1.0
+            else:
+                units -= 1.0
+        out[fam] = (units / len(rows)) < -0.15
+    return out
 
 
 def compute_recalib(tracker, min_n=30, weeks_back=4):
@@ -298,15 +347,6 @@ def resolve_team(name, team_db_norm):
     return best
 
 
-def calculate_double_chance_probs(models, features):
-    probs_1x2 = models['1x2'].predict_proba(features)[0]
-    return {
-        '1X': probs_1x2[0] + probs_1x2[1],
-        'X2': probs_1x2[2] + probs_1x2[1],
-        '12': probs_1x2[0] + probs_1x2[2]
-    }
-
-
 def calculate_over05_ht_prob(prob_over25):
     base_prob = 0.70
     correlation_factor = prob_over25 * 0.3
@@ -315,55 +355,6 @@ def calculate_over05_ht_prob(prob_over25):
     prob_method2 = 1 - poisson.pmf(0, expected_goals_ht)
     return (prob_method1 * 0.4) + (prob_method2 * 0.6)
 
-
-def family_circuit_breaker(tracker):
-    # Pausa una familia (Overs/1X2) si su yield en los ultimos 30 liquidados
-    # de la EPOCA ACTUAL (posterior al despliegue de modelos) es < -0.15 u.
-    # Tras un reentrenamiento, la memoria se reinicia y la familia puede
-    # volver a fluir para ser medida de nuevo.
-    picks = [p for p in tracker.get_all_picks() if p.get('status') in ('won', 'lost')]
-    cutoff = None
-    try:
-        resp = tracker.client.table('meta').select('value') \
-            .eq('key', 'model_deployed_at').execute()
-        if resp.data:
-            cutoff = datetime.fromisoformat(
-                resp.data[0]['value'].replace('Z', '+00:00'))
-            if cutoff.tzinfo is None:
-                cutoff = cutoff.replace(tzinfo=timezone.utc)
-    except Exception:
-        cutoff = None
-    out = {}
-    for fam, pred in (('Overs', lambda m: m.startswith('Over')),
-                      ('1X2', lambda m: not m.startswith('Over'))):
-        rows = []
-        for p in picks:
-            if not pred(p.get('mercado') or ''):
-                continue
-            if cutoff:
-                try:
-                    t = datetime.fromisoformat(
-                        (p.get('timestamp') or '').replace('Z', '+00:00'))
-                    if t.tzinfo is None:
-                        t = t.replace(tzinfo=timezone.utc)
-                    if t < cutoff:
-                        continue
-                except Exception:
-                    continue
-            rows.append(p)
-        rows.sort(key=lambda p: p.get('id') or 0, reverse=True)
-        rows = rows[:30]
-        if len(rows) < 8:
-            out[fam] = False
-            continue
-        units = 0.0
-        for p in rows:
-            if p['status'] == 'won':
-                units += float(p['cuota']) - 1.0
-            else:
-                units -= 1.0
-        out[fam] = (units / len(rows)) < -0.15
-    return out
 
 def market_implied_features(event):
     """Probabilidades implícitas del mercado (devig), mismas features que
@@ -398,7 +389,6 @@ def market_implied_features(event):
     return ih, idd, ia, io25
 
 
-
 def scan_value_bets():
     logger.info("🚀 Iniciando escaneo automático...")
     if not get_keys():
@@ -423,7 +413,6 @@ def scan_value_bets():
     team_db_norm = {normalize_name(t): t for t in team_db}
     skipped_nodb = 0
 
-    # Capa B: recalibración empírica de probabilidades
     recalib = compute_recalib(tracker)
     if recalib:
         logger.info(f"🧮 Capa B activa: p_corr = {recalib['alpha']:.2f} + "
@@ -462,7 +451,6 @@ def scan_value_bets():
         if match_time_es <= now_es:
             continue
 
-        # Sin stats reales no hay predicción válida: se omite el partido
         home_key = resolve_team(home_team, team_db_norm)
         away_key = resolve_team(away_team, team_db_norm)
         if home_key is None or away_key is None:
@@ -494,14 +482,18 @@ def scan_value_bets():
             'Mkt_Impl_A': ia,
             'Mkt_Impl_O25': io25
         }])
-
-        probs_1x2 = models['1x2'].predict_proba(features)[0]
-        prob_over25 = models['over25'].predict_proba(features)[0][1]
-        prob_btts = models['btts'].predict_proba(features)[0][1]
-        dc_probs = calculate_double_chance_probs(models, features)
+        probs_1x2 = _predict(models['1x2'], features)
+        prob_over15 = _predict(models['over15'], features)[1]
+        prob_over25 = _predict(models['over25'], features)[1]
+        prob_over35 = _predict(models['over35'], features)[1]
+        prob_btts = _predict(models['btts'], features)[1]
+        dc_probs = {
+            '1X': probs_1x2[0] + probs_1x2[1],
+            'X2': probs_1x2[2] + probs_1x2[1],
+            '12': probs_1x2[0] + probs_1x2[2],
+        }
         prob_over05_ht = calculate_over05_ht_prob(prob_over25)
 
-        # Cuotas reales de The Odds API (mejor precio por mercado)
         best_odds = {}
         for bookmaker in event.get("bookmakers", []):
             for market in bookmaker.get("markets", []):
@@ -542,14 +534,11 @@ def scan_value_bets():
             elif market_key.startswith("Over_"):
                 point = float(market_key.split("_")[1])
                 if point == 1.5:
-                    prob = models['over15'].predict_proba(features)[0][1]
-                    mercado_name = "Over 1.5 Goles"
+                    prob, mercado_name = prob_over15, "Over 1.5 Goles"
                 elif point == 2.5:
-                    prob = models['over25'].predict_proba(features)[0][1]
-                    mercado_name = "Over 2.5 Goles"
+                    prob, mercado_name = prob_over25, "Over 2.5 Goles"
                 elif point == 3.5:
-                    prob = models['over35'].predict_proba(features)[0][1]
-                    mercado_name = "Over 3.5 Goles"
+                    prob, mercado_name = prob_over35, "Over 3.5 Goles"
             elif market_key.startswith("DC_"):
                 dc_type = market_key.replace("DC_", "").replace("_CALC", "")
                 if dc_type == "1X":
@@ -569,8 +558,6 @@ def scan_value_bets():
             if prob is None:
                 continue
 
-            # Capa B: corregir la probabilidad antes de calcular el EV.
-            # Si la Capa B viva está activa, manda ella; si no, semilla.
             if recalib:
                 prob = max(0.03, min(0.97, recalib['alpha'] + recalib['beta'] * prob))
             else:
@@ -579,7 +566,6 @@ def scan_value_bets():
             ev = (prob * odd) - 1
             ev_percentage = ev * 100
 
-            # Diagnóstico: mejor candidato del escaneo (aunque no se registre)
             if ev_percentage > stats.get('max_ev', -99.0):
                 stats['max_ev'] = ev_percentage
                 stats['max_ev_detail'] = f"{mercado_name} · {home_team} vs {away_team}"
@@ -605,7 +591,6 @@ def scan_value_bets():
     if skipped_nodb:
         logger.info(f"⏭️ {skipped_nodb} partidos omitidos: algún equipo fuera de team_stats_db")
 
-    # ---- Cortacircuitos por familia (28/11): cuarentena automática ----
     fam_paused = family_circuit_breaker(tracker)
     pausadas = [k for k, v in fam_paused.items() if v]
     if pausadas:
@@ -640,7 +625,6 @@ def scan_value_bets():
                 f"🚫 Ligas excluidas por historial: {len(blacklist)}\n"
                 f"ℹ️ Más info: /glosario")
         if top10:
-            # Deduplicación: no re-alertar picks ya alertados en scans previos
             todos = tracker.get_all_picks()
             con_msg = {p.get('raw_hash') for p in todos if p.get('telegram_message_id')}
             sin_msg = {p.get('raw_hash'): p['id'] for p in todos
